@@ -959,8 +959,8 @@ export async function apply(ctx, config) {
         lines.push(`  ${ts.cut_ratio > 0.3 ? '❌' : '✅'} ${ts.verdict}（切断 ${(ts.cut_ratio * 100).toFixed(0)}%）`);
         if (ts.cut_ratio > 0.3) {
           if (r.cutTail?.length) lines.push('  样本: ' + r.cutTail.slice(0, 3).join(' | '));
-          lines.push('  ⚠️  收尾电平 > -12dB 说明**源音频本身**就停在满电平，补静音底救不了。'
-            + '要么换语料，要么从原始封包重建——不要拿已经切过的 wav 再切一次。');
+          lines.push('  ⚠️  收尾电平 > -12dB 可能来自原录音，也可能是长音频分段切在有声处。'
+            + '请对照源文件复听切点，补静音无法恢复缺失的语音。');
         }
       }
       lines.push('', '下一步: train_qc（不过质量门不要进训练）');

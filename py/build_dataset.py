@@ -13,12 +13,13 @@ build_dataset.py —— 把「台词清单 + 语音文件」变成 DDSP-SVC 能�
        整个目录当成同一个角色，只做清洗与规格化。这是「番剧/录屏/合集」路线的复用入口。
 
 统一规格（来自 configs/reflow-barbara.yaml）：44100Hz / 单声道 / PCM16，片段 [min_sec, max_sec]。
-超长片段按能量谷切分，不硬切，避免把字切碎。
+超长片段优先在能量谷切分，找不到合适停顿时按时长分配，仍需复听切点。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -60,6 +61,9 @@ def frame_db(y: np.ndarray, sr: int, hop_sec: float = 0.02):
     if n < 3:
         return None, frame
     rms = np.sqrt(np.mean(y[: n * frame].reshape(n, frame) ** 2, axis=1) + 1e-12)
+    if len(y) % frame:
+        # 不足 20 ms 的末帧也可能是最后一个有声帧，按实际长度计算。
+        rms = np.append(rms, np.sqrt(np.mean(y[n * frame:] ** 2) + 1e-12))
     return 20 * np.log10(rms + 1e-12), frame
 
 
@@ -135,29 +139,36 @@ def dc_remove(y: np.ndarray) -> np.ndarray:
     return y - float(np.mean(y))
 
 
-def split_by_energy(y: np.ndarray, sr: int, max_sec: float, min_sec: float):
-    """超长音频按能量谷切成若干段，每段尽量接近 max_sec 且不短于 min_sec。"""
-    if len(y) <= max_sec * sr:
+def split_by_energy(y: np.ndarray, sr: int, max_sec: float, min_sec: float, pad: int = 0):
+    """以采样点分段。y 已留尾，只有内部切点需要额外的 pad 个采样。"""
+    lower = max(1, math.ceil(min_sec * sr) - pad)
+    upper = math.floor(max_sec * sr) - pad
+    if sr <= 0 or not 0 <= min_sec <= max_sec or pad < 0 or upper < lower:
+        raise ValueError("时长范围或留尾长度无效")
+    size = len(y) - pad
+    if size <= upper:
         return [y]
-    frame = int(sr * 0.05)
-    n = len(y) // frame
+    count = (size + upper - 1) // upper
+    if size < count * lower:
+        raise ValueError("无法同时满足分段时长上下限并保留末段，请调整 minSec/maxSec")
+    frame = max(1, int(sr * 0.05))
+    n = size // frame
     rms = np.sqrt(np.mean(y[: n * frame].reshape(n, frame) ** 2, axis=1) + 1e-12)
-    db = 20 * np.log10(rms + 1e-12)
-    thr = np.percentile(db, 20)
-    valleys = [i for i in range(1, n - 1) if db[i] <= thr and db[i] <= db[i - 1] and db[i] <= db[i + 1]]
-    cuts = [0]
-    target = int(max_sec * sr / frame)
-    lo = int(min_sec * sr / frame)
-    while cuts[-1] + target < n:
-        start = cuts[-1]
-        window = [v for v in valleys if start + lo <= v <= start + target]
-        cuts.append(window[-1] if window else start + target)
-    cuts.append(n)
+    threshold = np.percentile(rms, 20) if n else 0
+    valleys = (np.flatnonzero((rms[1:-1] <= threshold) & (rms[1:-1] <= rms[:-2])
+                              & (rms[1:-1] <= rms[2:])) + 1) * frame + frame // 2
+    start = 0
     out = []
-    for a, b in zip(cuts[:-1], cuts[1:]):
-        seg = y[a * frame: min(len(y), b * frame)]
-        if len(seg) >= min_sec * sr * 0.8:
-            out.append(seg)
+    for remaining in range(count - 1, 0, -1):
+        # 每一刀都给后续所有段留够样本和补尾空间，最后一段不能被丢弃。
+        lo = max(start + lower, size - remaining * upper)
+        hi = min(start + upper, size - remaining * lower)
+        i = np.searchsorted(valleys, hi, side="right") - 1
+        cut = int(valleys[i]) if i >= 0 and valleys[i] >= lo else start + (size - start) // (remaining + 1)
+        seg = y[start:cut]
+        out.append(np.pad(seg, (0, pad)) if pad else seg)
+        start = cut
+    out.append(y[start:])  # 保留非整帧末尾和源文件的自然衰减
     return out
 
 
@@ -226,13 +237,10 @@ def convert_one(src: str, dst: str, target_sr: int, min_sec: float, max_sec: flo
     y = trim_silence(y, target_sr, head_pad_sec=head_pad, tail_pad_sec=tail_pad, trim_tail=trim_tail)
     if y.size == 0:
         raise ValueError("空音频")
-    segs = []
-    for seg in split_by_energy(y, target_sr, max_sec, min_sec):
-        seg = trim_silence(seg, target_sr, head_pad_sec=head_pad, tail_pad_sec=tail_pad, trim_tail=trim_tail)
-        if len(seg) / target_sr >= min_sec:
-            segs.append(seg)
-    if not segs:
+    if len(y) / target_sr < min_sec:
         raise ValueError("裁剪后短于下限")
+    pad = 0 if trim_tail else int(tail_pad * target_sr)
+    segs = split_by_energy(y, target_sr, max_sec, min_sec, pad)
     base = os.path.splitext(dst)[0]
     tails = []
     for i, seg in enumerate(segs):
@@ -268,6 +276,11 @@ def main(argv=None) -> int:
                          "训出来的模型会吞末字，不要在生产数据集上打开")
     ap.add_argument("--report", default="")
     args = ap.parse_args(argv)
+
+    if not (args.sample_rate > 0 and 0 <= args.min_sec <= args.max_sec < math.inf
+            and 0 <= args.tail_pad < args.max_sec and 0 <= args.head_pad < math.inf):
+        print(json.dumps({"ok": False, "error": "采样率、时长范围或留尾长度无效"}, ensure_ascii=False))
+        return 2
 
     if not os.path.isdir(args.voice_dir):
         print(json.dumps({"ok": False, "error": f"语音目录不存在: {args.voice_dir}"}, ensure_ascii=False))

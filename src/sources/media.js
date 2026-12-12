@@ -108,7 +108,7 @@ const media = {
     };
   },
 
-  async build(ctx, { input, speakers, minSec, maxSec, sampleRate, limit }) {
+  async build(ctx, { input, speakers, minSec, maxSec, sampleRate, limit, tailPad, trimTail }) {
     const det = await this.detect(ctx, { input });
     if (!det.ok) return det;
     if (det.kind !== 'audio-dir') {
@@ -125,13 +125,16 @@ const media = {
       '--min-sec', String(minSec), '--max-sec', String(maxSec),
       '--sample-rate', String(sampleRate), '--report', report];
     if (limit) args.push('--limit', String(limit));
+    if (tailPad != null) args.push('--tail-pad', String(tailPad));
+    if (trimTail) args.push('--trim-tail');
     const r = await ctx.runPy('build_dataset.py', args, { timeoutMs: 4 * 3600_000 });
     const parsed = ctx.lastJson(r.stdout);
-    if (!r.ok || !parsed) return { ok: false, detail: '构建失败', stderr: r.stderr?.slice(-1200) };
+    if (!r.ok || !parsed) return { ok: false, detail: parsed?.error || '构建失败', stderr: r.stderr?.slice(-1200) };
     return {
       ok: (parsed.built ?? 0) > 0,
       datasets: parsed.speakers ?? [],
       built: parsed.built, minutes: parsed.minutes, reportPath: report,
+      tailStats: parsed.tail_stats ?? null, cutTail: parsed.cut_tail ?? [],
       detail: `产出 ${parsed.built} 个片段 / ${parsed.minutes} 分钟`,
     };
   },
