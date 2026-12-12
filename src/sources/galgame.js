@@ -384,7 +384,7 @@ const galgame = {
     const r = await ctx.runPy('build_dataset.py', args, { timeoutMs: 4 * 3600_000 });
     const parsed = ctx.lastJson(r.stdout);
     if (!r.ok || !parsed) {
-      return { ok: false, detail: '构建失败', stderr: r.stderr?.slice(-1200), cmdline: r.cmdline };
+      return { ok: false, detail: parsed?.error || '构建失败', stderr: r.stderr?.slice(-1200), cmdline: r.cmdline };
     }
     return {
       ok: (parsed.built ?? 0) > 0,
